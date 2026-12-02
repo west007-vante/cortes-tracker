@@ -290,7 +290,7 @@
     <div class="card" style="margin-bottom:22px">
       <div class="head">
         <div><h2>Pedidos ativos</h2><div class="sub">Some só quando risco + enfesto + corte + nota + retirada = Sim (pagamento pode ficar pendente)</div></div>
-        <div class="row-inline" style="flex-wrap:wrap"><input type="text" id="painelBusca" placeholder="🔎 Buscar cliente / Nº / código (acha concluídos)" style="max-width:280px" /><button class="btn ghost" id="toggleDone">Mostrar concluídos</button><button class="btn primary" onclick="go('lancar')">+ Lançar pedido</button></div>
+        <div class="row-inline" style="flex-wrap:wrap"><input type="text" id="painelBusca" placeholder="🔎 Buscar cliente / Nº / código (acha concluídos)" style="max-width:280px" /><select id="painelOrdem" aria-label="Ordem dos pedidos" style="max-width:190px"><option value="recentes">Mais recentes primeiro</option><option value="antigos">Mais antigos primeiro</option></select><button class="btn ghost" id="toggleDone">Mostrar concluídos</button><button class="btn primary" onclick="go('lancar')">+ Lançar pedido</button></div>
       </div>
       <div style="overflow-x:auto"><table id="painelTable"></table></div>
     </div>
@@ -544,7 +544,19 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){retur
 function canPainel(){return currentUser&&(currentUser.papel==='gerente'||currentUser.papel==='risco');}
 function isGerente(){return currentUser&&currentUser.papel==='gerente';}
 
-async function rpc(name,args){try{const {data,error}=await sb.rpc(name,args||{});if(error)return {ok:false,msg:error.message};return data;}catch(e){return {ok:false,msg:String(e&&e.message||e)};}}
+async function rpc(name,args){try{const {data,error}=await sb.rpc(name,args||{});if(error)return {ok:false,msg:error.message,code:error.code,uncertain:!error.code||String(error.code).startsWith('08')};return data||{ok:false,msg:'Resposta vazia do servidor. Confira antes de repetir.',uncertain:true};}catch(e){return {ok:false,msg:String(e&&e.message||e),uncertain:true};}}
+const busyActions=new Set();
+async function exclusiveAction(key, action){if(busyActions.has(key))return;busyActions.add(key);try{return await action();}finally{busyActions.delete(key);}}
+async function editarClienteSeguro(args){const first=await rpc('editar_cliente',args);if(!first||first.code!=='PGRST202')return first;const next={...args};if('p_cpf' in next){next.p_cpf_cnpj=next.p_cpf;delete next.p_cpf;}else{next.p_cpf=next.p_cpf_cnpj;delete next.p_cpf_cnpj;}return rpc('editar_cliente',next);}
+
+
+async function criarPedidoSeguro(args){
+ const campos={cliente_id:args.p_cliente_id,numero:args.p_numero,material:args.p_material,qtd_material:args.p_qtd_material,ref_molde:args.p_ref_molde,grade:args.p_grade,obs:args.p_obs,quantidade:args.p_quantidade,cores:args.p_cores,largura_bobina:args.p_largura_bobina,prazo:args.p_prazo||null};
+ const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(campos))))).map(b=>b.toString(16).padStart(2,'0')).join('');
+ const key='cortes_request_v9_'+currentUser.id;let saved;
+ try{saved=JSON.parse(localStorage.getItem(key)||'null');if(!saved||saved.hash!==hash){saved={hash,id:crypto.randomUUID()};localStorage.setItem(key,JSON.stringify(saved));}}catch(e){return {ok:false,msg:'Não foi possível proteger o envio neste navegador. Habilite o armazenamento local antes de criar o pedido.'};}
+ return rpc('criar_pedido_seguro_v9',{p_token:args.p_token,p_request_id:saved.id,p_campos:campos});
+}
 
 /* ---------- AUTH ---------- */
 async function boot(){
@@ -625,7 +637,7 @@ async function fetchPaged(table, orderColumn, ascending, maxRows=Infinity){
   while(rows.length<maxRows){
     const pageSize=Math.min(1000,maxRows-rows.length);
     const {data,error}=await sb.from(table).select('*')
-      .order(orderColumn,{ascending})
+      .order(orderColumn,{ascending}).order('id',{ascending})
       .range(rows.length,rows.length+pageSize-1);
     if(error)throw error;
     rows.push(...(data||[]));
@@ -633,14 +645,20 @@ async function fetchPaged(table, orderColumn, ascending, maxRows=Infinity){
   }
   return rows;
 }
+let loadingAll=null, reloadAllPending=false;
 async function loadAll(){
+  if(loadingAll){reloadAllPending=true;return loadingAll;}
+  loadingAll=(async()=>{do{reloadAllPending=false;await loadAllOnce();}while(reloadAllPending);})();
+  try{return await loadingAll;}finally{loadingAll=null;}
+}
+async function loadAllOnce(){
   if(!canPainel())return;
   try{
     const [r1,r2]=await Promise.all([
       fetchPaged('pedidos','created_at',true),
-      fetchPaged('eventos','ts',false,1500)
+      fetchPaged('eventos','ts',false)
     ]);
-    PEDIDOS=r1; EVENTOS=r2; setConn(true); renderAll();
+    PEDIDOS=Array.from(new Map(r1.map(p=>[p.id,p])).values()); EVENTOS=Array.from(new Map(r2.map(p=>[p.id,p])).values()); setConn(true); renderAll();
   }catch(err){console.error('loadAll',err);setConn(false,err.message||String(err));}
 }
 function setConn(ok,msg){const dot=document.getElementById('connDot'),pill=document.getElementById('connPill');
@@ -681,18 +699,15 @@ function abrirEditar(id){const p=pedById(id);if(!p)return;editId=id;
   document.getElementById('editModal').style.display='flex';}
 function fecharEditar(){document.getElementById('editModal').style.display='none';editId=null;}
 async function salvarEdicao(){
-  if(!editId)return;const btn=document.getElementById('btnSalvarEd');btn.disabled=true;
-  const campos={};E_CAMPOS.forEach(f=>{const el=document.getElementById('e_'+f);if(el)campos[f]=el.value.trim();});
-  const r=await rpc('editar_pedido',{p_token:currentUser.token,p_id:editId,p_campos:campos});
-  if(!r.ok){btn.disabled=false;alert('Erro: '+(r.msg||'não autorizado'));return;}
-  // alterar quantidade de peças — via set_pecas (pelo código), separado do editar_pedido
-  const p=pedById(editId), peEl=document.getElementById('e_pecas'), peVal=peEl?peEl.value.trim():'';
-  if(p && peVal!=='' && String(p.pecas==null?'':p.pecas)!==peVal){
-    const pr=await rpc('set_pecas',{p_token:currentUser.token,p_codigo:p.codigo,p_pecas:parseInt(peVal,10)});
-    if(!pr||pr.ok!==true)alert('Pedido salvo, mas as peças não gravaram: '+((pr&&pr.msg)||'erro'));
-  }
-  btn.disabled=false;
-  fecharEditar(); await loadAll(); if(isGerente())await loadClientes();
+ if(!editId)return;const id=editId,btn=document.getElementById('btnSalvarEd');btn.disabled=true;
+ try{
+ const campos={};E_CAMPOS.forEach(f=>{const el=document.getElementById('e_'+f);if(el)campos[f]=el.value.trim();});
+ const pe=document.getElementById('e_pecas'),raw=pe?pe.value.trim():'';const pecas=raw===''?null:Number(raw);
+ if(pecas!==null&&(!Number.isSafeInteger(pecas)||pecas<0)){alert('Informe um número inteiro de peças.');return;}
+ const r=await rpc('editar_pedido_seguro_v9',{p_token:currentUser.token,p_id:id,p_campos:campos,p_pecas:pecas});
+ if(!r||!r.ok){alert((r&&r.msg)||'Salvamento não confirmado. Os campos foram mantidos.');return;}
+ fecharEditar();await loadAll();if(isGerente())await loadClientes();
+ }finally{btn.disabled=false;}
 }
 
 /* ---------- helpers ---------- */
@@ -720,6 +735,7 @@ function renderPainel(){
     const m=p=>(p.cliente||'').toLowerCase().includes(busca)||String(p.numero||'').toLowerCase().includes(busca)||String(p.codigo||'').toLowerCase().includes(busca)||String(p.ref||p.ref_molde||'').toLowerCase().includes(busca);
     rows=PEDIDOS.filter(m).slice().sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
   } else { rows=showDone?open.concat(done):open; }
+  rows.sort((a,b)=>{const d=new Date(b.created_at)-new Date(a.created_at)||String(b.id).localeCompare(String(a.id));return document.getElementById('painelOrdem').value==='antigos'?-d:d;});
   const t=document.getElementById('painelTable'); const ger=isGerente();
   if(!rows.length){t.innerHTML=`<tbody><tr><td><div class="empty"><div class="big">${busca?'Nada encontrado pra "'+esc(busca)+'"':'Nenhum pedido ativo'}</div>${busca?'Tente outro nome, número ou código.':'Lance um pedido pra começar.'}</div></td></tr></tbody>`;return;}
   let body='';
@@ -963,7 +979,7 @@ function prodRange(){
     if(!a||!b)return {f0:0,t0:-1,nDias:null,label:'Escolha as duas datas (de / até)'};
     if(b<a){const tmp=a;a=b;b=tmp;} // inverte se veio trocado
     const f0=new Date(a+'T00:00:00').getTime(), t0=new Date(b+'T23:59:59').getTime();
-    return {f0:f0,t0:t0,nDias:Math.round((t0-f0)/864e5)+1,label:fmtPrazo(a)+' até '+fmtPrazo(b)};
+    return {f0:f0,t0:t0,nDias:(Date.parse(b+'T00:00:00Z')-Date.parse(a+'T00:00:00Z'))/864e5+1,label:fmtPrazo(a)+' até '+fmtPrazo(b)};
   }
   return {f0:0,t0:Date.now()+864e5,nDias:null,label:'Geral (tudo)'};
 }
@@ -1071,7 +1087,7 @@ function abrirEditarCliente(id){const c=CLIENTES.find(x=>x.id===id);if(!c)return
 function fecharEditarCliente(){document.getElementById('editClienteModal').style.display='none';editClienteId=null;}
 async function salvarEditarCliente(){
   if(!editClienteId)return;const btn=document.getElementById('btnSalvarCli'),msg=document.getElementById('ecMsg');btn.disabled=true;msg.className='authmsg';msg.textContent='Salvando…';
-  const r=await rpc('editar_cliente',{p_token:currentUser.token,p_id:editClienteId,
+  const r=await editarClienteSeguro({p_token:currentUser.token,p_id:editClienteId,
     p_nome:document.getElementById('ec_nome').value.trim(),
     p_cpf_cnpj:document.getElementById('ec_cpf_cnpj').value.trim(),
     p_telefone:document.getElementById('ec_telefone').value.trim(),
@@ -1128,7 +1144,7 @@ function renderBip(){
   </div>`;
   const inp=document.getElementById('scanInput');
   inp.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();handleScan(inp.value);inp.value='';}});
-  inp.addEventListener('blur',()=>{if(viewActive('estacoes'))setTimeout(()=>{const ae=document.activeElement;if(ae&&ae.id==='notaPecas')return;const x=document.getElementById('scanInput');if(x)x.focus();},10);});
+  inp.addEventListener('blur',()=>{if(viewActive('estacoes'))setTimeout(()=>{const ae=document.activeElement;if(ae&&ae.closest('.scanbox')&&ae.id!=='scanInput')return;const x=document.getElementById('scanInput');if(x)x.focus();},10);});
   const np=document.getElementById('notaPecas');
   if(np)np.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const s=document.getElementById('scanInput');if(s)s.focus();}});
   setTimeout(()=>{const f=document.getElementById(ehNota?'notaPecas':'scanInput');if(f)f.focus();},50);
@@ -1191,6 +1207,7 @@ document.getElementById('toggleDone').addEventListener('click',e=>{showDone=!sho
 document.getElementById('printSelect').addEventListener('change',drawLabel);
 /* busca do painel (item 4+7) */
 document.getElementById('painelBusca').addEventListener('input',renderPainel);
+document.getElementById('painelOrdem').addEventListener('change',renderPainel);
 /* registro de tempo (item 2) */
 document.getElementById('tlData').addEventListener('change',()=>{const b=document.getElementById('tlBusca');if(b)b.value='';renderTimelog();});
 document.getElementById('tlHoje').addEventListener('click',()=>{document.getElementById('tlData').value=tlHojeStr();document.getElementById('tlBusca').value='';renderTimelog();});
@@ -1217,31 +1234,30 @@ let selectedClienteId=null;
 function loadClientes(){return rpc('listar_clientes',{p_token:currentUser.token}).then(r=>{if(r&&r.ok){CLIENTES=r.clientes||[];renderClientesDatalist();}});}
 function renderClientesDatalist(){const dl=document.getElementById('clientesList');if(dl)dl.innerHTML=CLIENTES.map(c=>'<option value="'+esc(c.nome)+'"></option>').join('');}
 function updateClienteHint(c){const h=document.getElementById('clienteHint');if(!h)return;if(c){h.textContent='✓ Cliente já cadastrado — dados preenchidos sozinho.';h.style.color='var(--green)';}else{h.textContent='Cliente novo? preencha CPF/endereço. Já cadastrado? escolha na lista.';h.style.color='var(--muted)';}}
-function resetForm(){const f=document.getElementById('formPedido');f.reset();selectedClienteId=null;setNextNumero();updateClienteHint(null);}
+function resetForm(){const f=document.getElementById('formPedido');if(f.dataset.resultadoIncerto){alert('Confira no painel se o pedido foi criado antes de limpar e enviar novamente.');return;}f.reset();delete f.dataset.resultadoIncerto;delete f.dataset.pedidoCriadoId;selectedClienteId=null;setNextNumero();updateClienteHint(null);}
 document.getElementById('clienteInput').addEventListener('input',function(){
   const nome=this.value.trim().toLowerCase();const c=CLIENTES.find(x=>x.nome.toLowerCase()===nome);
   if(c){selectedClienteId=c.id;document.getElementById('cpfInput').value=c.cpf_cnpj||'';document.getElementById('telInput').value=c.telefone||'';document.getElementById('endInput').value=c.endereco||'';updateClienteHint(c);}
   else{selectedClienteId=null;updateClienteHint(null);}
 });
 document.getElementById('formPedido').addEventListener('submit',async e=>{
-  e.preventDefault();const f=e.target,btn=document.getElementById('btnCriar');btn.disabled=true;
-  const r=await rpc('criar_pedido',{p_token:currentUser.token,
+  e.preventDefault();if(busyActions.has('criarPedido'))return;busyActions.add('criarPedido');const f=e.target,btn=document.getElementById('btnCriar');btn.disabled=true;
+  try{
+  if(f.dataset.pedidoCriadoId){alert('Este pedido já foi criado. Confira o painel ou a impressão antes de lançar outro.');return;}
+  if(f.dataset.resultadoIncerto){alert('O servidor informou sucesso sem identificar o pedido. Confira o painel antes de repetir.');return;}
+  const prazoVal=f.prazo.value;
+  const r=await criarPedidoSeguro({p_token:currentUser.token,p_prazo:prazoVal,
     p_cliente_id:selectedClienteId, p_cliente_nome:f.cliente.value.trim(),
     p_cpf:f.cpf.value.trim()||null, p_endereco:f.endereco.value.trim()||null, p_telefone:f.telefone.value.trim()||null,
     p_numero:f.numero.value.trim()||null, p_material:f.material.value.trim()||null, p_qtd_material:f.qtd.value.trim()||null,
     p_ref_molde:f.refmolde.value.trim()||null, p_grade:f.grade.value.trim()||null, p_obs:f.obs.value.trim()||null,
     p_quantidade:f.quantidade.value.trim()||null, p_cores:f.cores.value.trim()||null, p_largura_bobina:f.largura.value.trim()||null});
-  btn.disabled=false;
   if(!r.ok){alert('Erro ao criar pedido: '+(r.msg||'')); if((r.msg||'').includes('autoriz'))relogar(); return;}
-  // item 1: grava o prazo (criar_pedido não aceita prazo) via função cirúrgica que só toca o prazo.
-  // Sem o supabase_v6 aplicado, só registra aviso no console — NUNCA quebra a criação nem mexe em outro campo.
-  const prazoVal=f.prazo.value;
-  if(prazoVal && r.pedido && r.pedido.id){
-    const pr=await rpc('pedido_set_prazo',{p_token:currentUser.token,p_id:r.pedido.id,p_prazo:prazoVal});
-    if(!pr||pr.ok!==true){ console.warn('Prazo não gravado — falta aplicar o supabase_v6 (pedido_set_prazo).', pr&&pr.msg); }
-  }
+  if(!r.pedido||!r.pedido.id){f.dataset.resultadoIncerto='true';alert('O servidor informou sucesso sem identificar o pedido. Confira o painel antes de repetir.');return;}
+  f.dataset.pedidoCriadoId=r.pedido.id;
   await loadAll(); await loadClientes(); resetForm();
   const sel=document.getElementById('printSelect');sel.value=r.pedido.id;go('impressao');
+  }finally{btn.disabled=false;busyActions.delete('criarPedido');}
 });
 
 /* ---------- aparência / tema ---------- */
@@ -1395,80 +1411,39 @@ async function excluirDaFicha(id){
 let prodVerParados=false;
 
 renderProducao = function(){
-  const view=document.getElementById('v-producao'); if(!view)return;
-  /* pecasRegistros() devolve {pecas, ts, cliente, cid} — o corte é por ts */
-  const regs=(typeof pecasRegistros==='function')?pecasRegistros():[];
-  const r=(typeof prodRange==='function')?prodRange():null;
-  const dentro = r ? regs.filter(x=> x.ts>=r.f0 && x.ts<=r.t0) : regs;
-
-  const totalPecas=dentro.reduce((s,x)=>s+Number(x.pecas||0),0);
-  /* no modo "Geral" o nDias vem null: a média cai pros dias que tiveram registro */
-  let nDias;
-  if(r && r.nDias) nDias=Math.max(1,r.nDias);
-  else { const dias=new Set(dentro.map(x=>new Date(x.ts).toDateString())); nDias=Math.max(1,dias.size); }
-
-  const porCli={};
-  dentro.forEach(x=>{porCli[x.cliente]=(porCli[x.cliente]||0)+Number(x.pecas||0);});
-  const rank=Object.entries(porCli).sort((a,b)=>b[1]-a[1]);
-  const teto=rank.length?rank[0][1]:1;
-
-  const parados=[];
-  (CLIENTES||[]).forEach(c=>{
-    const peds=PEDIDOS.filter(p=>p.cliente_id===c.id);
-    if(!peds.length)return;
-    const ult=Math.max(...peds.map(p=>new Date(p.created_at).getTime()));
-    const dd=Math.floor((Date.now()-ult)/864e5);
-    if(dd>=30) parados.push({nome:c.nome,dias:dd,tel:c.telefone});
-  });
-  parados.sort((a,b)=>b.dias-a.dias);
-
-  const perAtual=(typeof prodPeriodo!=='undefined')?prodPeriodo:'dia';
-  view.innerHTML=`
-    <div class="card" style="margin-bottom:18px">
-      <div class="head">
-        <div><h2>Produção — peças cortadas</h2><div class="sub">Conta pela bipagem da Nota. ${dentro.length} pedido(s) no período.</div></div>
-        <div class="row-inline">
-          <button class="btn sm" data-prod="dia">Dia</button>
-          <button class="btn sm" data-prod="semana">Semana</button>
-          <button class="btn sm" data-prod="geral">Geral</button>
-          <input type="date" id="prodData" style="max-width:150px" />
-        </div>
-      </div>
-      <div class="stats" style="margin:0;padding:18px;border-bottom:1px solid var(--line)">
-        <div class="stat"><div class="k">Peças no período</div><div class="v">${NUM(totalPecas)}</div></div>
-        <div class="stat"><div class="k">Média por dia</div><div class="v">${NUM(Math.round(totalPecas/nDias))}</div></div>
-        <div class="stat"><div class="k">Clientes atendidos</div><div class="v">${rank.length}</div></div>
-      </div>
-      <div style="padding:4px 0">
-        ${rank.length ? rank.map(([n,v])=>`<div class="barrow">
-            <div class="bn" title="${esc(n)}">${esc(n)}</div>
-            <div class="bt"><div class="bf" style="width:${Math.max(4,(v/teto)*100)}%"></div></div>
-            <div class="bv">${NUM(v)} pç <span class="ref" style="font-weight:400">(${totalPecas?Math.round(v/totalPecas*100):0}%)</span></div>
-          </div>`).join('')
-          : '<div class="empty">Nenhuma peça registrada no período.</div>'}
-      </div>
-    </div>
-    <div class="card">
-      <button class="maisdetalhe" onclick="prodVerParados=!prodVerParados;renderProducao()">
-        ${prodVerParados?'▾':'▸'} Clientes parados há 30+ dias (${parados.length})
-      </button>
-      ${prodVerParados ? (parados.length
-        ? `<table><thead><tr><th>Cliente</th><th>Sem pedido há</th><th>Telefone</th></tr></thead><tbody>
-           ${parados.map(c=>`<tr><td class="cli">${esc(c.nome)}</td><td>${c.dias} dias</td><td class="ref">${esc(c.tel)||'—'}</td></tr>`).join('')}
-           </tbody></table>`
-        : '<div class="empty">Nenhum cliente parado. 👍</div>') : ''}
-    </div>`;
-
-  /* o date picker é recriado junto com a view: repõe o valor e religa o onchange */
-  const dt=document.getElementById('prodData');
-  if(dt){
-    if(typeof prodDataStr==='function' && !dt.value) dt.value=prodDataStr();
-    dt.onchange=()=>renderProducao();
+  const view=document.getElementById('v-producao');if(!view)return;
+  // Os calendários permanecem no DOM, inclusive durante atualizações Realtime.
+  if(!document.getElementById('prodResultados')){
+    view.innerHTML=`<div class="card"><div class="head"><div><h2>Produção — peças cortadas</h2><div class="sub">Pela data da bipagem da Nota</div></div><div class="row-inline" style="flex-wrap:wrap"><button class="btn sm" data-prod="dia">Dia</button><button class="btn sm" data-prod="semana">Semana</button><button class="btn sm" data-prod="periodo">Período</button><button class="btn sm" data-prod="geral">Geral</button><label>Dia <input type="date" id="prodData" /></label><span id="prodRangeWrap" style="display:none"><label>De <input type="date" id="prodD1" /></label><label>Até <input type="date" id="prodD2" /></label></span></div></div><div id="prodResultados"></div></div>`;
+    document.getElementById('prodData').value=tlHojeStr();
+    document.getElementById('prodD1').value=tlHojeStr2(-6);
+    document.getElementById('prodD2').value=tlHojeStr();
+    ['prodData','prodD1','prodD2'].forEach(id=>document.getElementById(id).addEventListener('change',renderProducao));
+    view.querySelectorAll('[data-prod]').forEach(b=>b.onclick=()=>{prodPeriodo=b.dataset.prod;renderProducao();});
   }
-  document.querySelectorAll('[data-prod]').forEach(b=>{
-    b.classList.toggle('primary', b.dataset.prod===perAtual);
-    b.onclick=()=>{ if(typeof prodPeriodo!=='undefined'){ prodPeriodo=b.dataset.prod; } renderProducao(); };
-  });
+  view.querySelectorAll('[data-prod]').forEach(b=>b.classList.toggle('primary',b.dataset.prod===prodPeriodo));
+  document.getElementById('prodData').parentElement.style.display=['dia','semana'].includes(prodPeriodo)?'':'none';
+  document.getElementById('prodRangeWrap').style.display=prodPeriodo==='periodo'?'inline-flex':'none';
+  const r=prodRange(), dentro=pecasRegistros().filter(x=>x.ts>=r.f0&&x.ts<=r.t0);
+  const total=dentro.reduce((s,x)=>s+x.pecas,0);
+  const dias=r.nDias||Math.max(1,new Set(dentro.map(x=>new Date(x.ts).toDateString())).size);
+  const clientes=new Map();for(const x of dentro){const c=clientes.get(x.cid)||{nome:x.cliente,pecas:0};c.pecas+=x.pecas;clientes.set(x.cid,c);}
+  const rank=[...clientes.values()].sort((a,b)=>b.pecas-a.pecas);
+  // Mesma regra do faturamento: só Nota concluída e valor informado. Sem estimativas.
+  const faturados=PEDIDOS.filter(p=>{const ts=dataNotaTs(p);return p.nota&&p.valor!=null&&ts!=null&&ts>=r.f0&&ts<=r.t0;});
+  const valor=faturados.reduce((s,p)=>s+Number(p.valor),0);
+  const semValor=PEDIDOS.filter(p=>{const ts=dataNotaTs(p);return p.nota&&p.valor==null&&ts!=null&&ts>=r.f0&&ts<=r.t0;}).length;
+  document.getElementById('prodResultados').innerHTML=`<div class="sub" style="padding:12px 18px">${esc(r.label)} · ${dentro.length} pedido(s) com peças</div><div class="stats" style="padding:18px;margin:0"><div class="stat"><div class="k">Peças no período</div><div class="v">${NUM(total)}</div></div><div class="stat"><div class="k">Média por dia</div><div class="v">${NUM(Math.round(total/dias))}</div></div><div class="stat"><div class="k">Clientes atendidos</div><div class="v">${rank.length}</div></div><div class="stat"><div class="k">Faturamento no período</div><div class="v money">${BRL(valor)}</div><div class="sub">${semValor?semValor+' nota(s) sem valor informado':'Valores registrados nas Notas'}</div></div></div>${rank.map(c=>`<div class="barrow"><div class="bn">${esc(c.nome)}</div><div class="bv">${NUM(c.pecas)} pç</div></div>`).join('')||'<div class="empty">Nenhuma peça registrada no período.</div>'}`;
+};
+const renderProdComPeriodo=renderProducao;
+renderProducao=function(){
+  renderProdComPeriodo();const el=document.getElementById('prodResultados');if(!el)return;
+  el.insertAdjacentHTML('beforeend',`<button class="maisdetalhe" onclick="prodVerParados=!prodVerParados;renderProducao()">${prodVerParados?'▾':'▸'} Clientes parados há 30+ dias</button><table id="prodChurnTable" style="display:${prodVerParados?'table':'none'}"></table>`);
+  if(prodVerParados)renderProdChurn();
+};
+function dataNotaTs(p){
+  const efetiva=EVENTOS.filter(e=>e.pedido_id===p.id&&e.stage==='nota'&&e.data_bipagem).sort((a,b)=>new Date(a.ts)-new Date(b.ts))[0];
+  return efetiva?new Date(efetiva.data_bipagem+'T12:00:00').getTime():tsEtapa(p.id,'nota');
 }
 
 document.addEventListener('keydown',e=>{ if(e.key==='Escape') fecharFicha(); });
@@ -1630,7 +1605,7 @@ async function salvarCadastro(){
     p_endereco:document.getElementById('cad_end').value.trim() };
   const btn=document.getElementById('cadSalvar'); btn.disabled=true;
   const r = cadEditandoId
-    ? await rpc('editar_cliente',{...base, p_id:cadEditandoId})
+    ? await rpc('editar_cliente',{p_token:base.p_token,p_id:cadEditandoId,p_nome:base.p_nome,p_cpf_cnpj:base.p_cpf,p_telefone:base.p_telefone,p_endereco:base.p_endereco})
     : await rpc('criar_cliente', base);
   btn.disabled=false;
   if(!r||!r.ok){ alert((r&&r.msg)||'Não consegui salvar'); if(((r&&r.msg)||'').includes('autoriz'))relogar(); return; }
@@ -1653,6 +1628,7 @@ async function restaurarCliente(id){
 /* ---------- "Lançar pedido": só escolhe cliente já cadastrado ---------- */
 function preencherSelectClientes(){
   const sel=document.getElementById('clienteSelect'); if(!sel)return;
+  if(document.activeElement===sel)return;
   const atual=sel.value;
   const lista=clientesAtivos().slice().sort((a,b)=>(a.nome||'').localeCompare(b.nome||'','pt-BR'));
   /* o value carrega o NOME e o id vai em data-id: o submit original lê
@@ -1689,6 +1665,8 @@ function preencherSelectClientes(){
 const _renderBipOriginal = renderBip;
 renderBip = function(){
   _renderBipOriginal();
+  const scan=document.getElementById('scanInput');
+  if(scan){const label=document.createElement('label');label.textContent='Data da bipagem';const date=document.createElement('input');date.type='date';date.id='bipData';date.value=tlHojeStr();date.dataset.manual='false';date.addEventListener('change',()=>{date.dataset.manual=date.value===tlHojeStr()?'false':'true';});date.addEventListener('focus',()=>{if(date.dataset.manual==='false')date.value=tlHojeStr();});label.appendChild(date);scan.before(label);}
   const pin=document.getElementById('notaPecas'); if(!pin)return;
   const box=pin.parentElement;
   box.className='notafields';
@@ -1706,39 +1684,31 @@ renderBip = function(){
   nv.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();if(si)si.focus();}});
   if(si) si.addEventListener('blur',()=>setTimeout(()=>{
     const ae=document.activeElement;
-    if(ae&&(ae.id==='notaPecas'||ae.id==='notaValor'))return;
+    if(ae&&ae.closest('.scanbox')&&ae.id!=='scanInput')return;
     const x=document.getElementById('scanInput'); if(x&&viewActive('estacoes'))x.focus();
   },10));
   setTimeout(()=>np.focus(),50);
 }
 
 handleScan = async function(code){
-  const msg=document.getElementById('scanMsg'); if(!msg)return;
-  if(!activeBipStation){msg.className='scanmsg err';msg.textContent='Escolha a estação/máquina primeiro.';return;}
-  if(!code.trim())return;
-
-  if(activeBipStation==='nota'){
-    const pin=document.getElementById('notaPecas'), vin=document.getElementById('notaValor');
-    const pecas=pin?parseInt(pin.value,10):NaN;
-    const valor=vin?parseFloat(String(vin.value).replace(',','.')):NaN;
-    /* as DUAS são obrigatórias — sem elas não bipa */
-    if(!(pecas>0)){msg.className='scanmsg err';msg.textContent='⛔ Informe a quantidade de peças antes de bipar.';if(pin)pin.focus();return;}
-    if(!(valor>0)){msg.className='scanmsg err';msg.textContent='⛔ Informe o valor faturado antes de bipar.';if(vin)vin.focus();return;}
-    msg.className='scanmsg';msg.textContent='…';
-    const pr=await rpc('set_pecas',{p_token:currentUser.token,p_codigo:code.trim(),p_pecas:pecas});
-    if(!pr||pr.ok!==true){msg.className='scanmsg err';msg.textContent='⛔ '+((pr&&pr.msg)||'Não consegui gravar as peças');return;}
-    const vr=await rpc('set_valor',{p_token:currentUser.token,p_codigo:code.trim(),p_valor:valor});
-    if(!vr||vr.ok!==true){msg.className='scanmsg err';msg.textContent='⛔ '+((vr&&vr.msg)||'Não consegui gravar o valor');return;}
-    const r=await bipe(code,activeBipStation,activeBipOperador);
+  if(busyActions.has('scan'))return;
+  const msg=document.getElementById('scanMsg');if(!msg||!activeBipStation||!code.trim())return;
+  const date=document.getElementById('bipData');if(date&&date.dataset.manual==='false')date.value=tlHojeStr();
+  const dia=date&&date.value;
+  if(!dia||!/^\d{4}-\d{2}-\d{2}$/.test(dia)||dia>tlHojeStr()){msg.className='scanmsg err';msg.textContent='Informe uma data válida até hoje.';return;}
+  const pin=document.getElementById('notaPecas'),vin=document.getElementById('notaValor');
+  const pecas=pin?Number(pin.value):null,valor=vin?Number(vin.value):null;
+  const station=activeBipStation, operador=activeBipOperador;
+  if(station==='nota'&&(!Number.isSafeInteger(pecas)||pecas<=0||!Number.isFinite(valor)||valor<=0)){msg.className='scanmsg err';msg.textContent='Informe peças inteiras e valor faturado maior que zero.';return;}
+  busyActions.add('scan');msg.className='scanmsg';msg.textContent='Salvando…';
+  try{
+    // Uma única transação. Não usar as três chamadas antigas como fallback.
+    const r=await rpc('bipar_com_data_v9',{p_token:currentUser.token,p_codigo:code.trim(),p_stage:station,p_operador:operador||null,p_data:dia,p_pecas:station==='nota'?pecas:null,p_valor:station==='nota'?valor:null});
     msg.className='scanmsg '+(r.ok?'ok':'err');
-    msg.textContent=r.msg+(r.ok?(' · '+NUM(pecas)+' peças · '+BRL(valor)):'');
-    if(r.ok){ if(pin)pin.value=''; if(vin)vin.value=''; if(pin)pin.focus(); }
-    return;
-  }
-  msg.className='scanmsg';msg.textContent='…';
-  const r=await bipe(code,activeBipStation,activeBipOperador);
-  msg.className='scanmsg '+(r.ok?'ok':'err');msg.textContent=r.msg;
-}
+    msg.textContent=r.ok?'✓ '+r.msg:(r.code==='PGRST202'?'Atualização da bipagem ainda não instalada no banco. Nenhuma operação foi enviada às funções antigas.':(r.uncertain?'Sem confirmação. Confira o pedido antes de repetir.':r.msg||'Não foi possível salvar.'));
+    if(r.ok){if(pin)pin.value='';if(vin)vin.value='';if(date){date.value=tlHojeStr();date.dataset.manual='false';}await loadAll();if(pin)pin.focus();}
+  }finally{busyActions.delete('scan');}
+};
 
 /* ---------- dashboard ---------- */
 let fatPeriodo='30', fatChart=null;
@@ -1849,6 +1819,13 @@ document.addEventListener('input', e=>{ if(e.target.id==='cadBusca')  renderCada
 document.addEventListener('change',e=>{ if(e.target.id==='cadVerArq') renderCadastros(); });
 document.addEventListener('keydown',e=>{ if(e.key==='Escape') fecharCadastro(); });
 setTimeout(()=>{ const b=document.getElementById('cadSalvar'); if(b) b.addEventListener('click',salvarCadastro); },0);
+
+// Travas para clique duplo; liberação também em caso de falha inesperada.
+for(const [name,key,buttonId] of [['salvarEdicao','editarPedido','btnSalvarEd'],['salvarCadastro','cadastro','cadSalvar'],['salvarEditarCliente','editarCliente','btnSalvarCli']]){
+  const original=window[name];window[name]=async function(...args){return exclusiveAction(key,async()=>{try{return await original.apply(this,args);}catch(e){alert('Não houve confirmação do salvamento. Confira o registro antes de repetir.');}finally{const btn=document.getElementById(buttonId);if(btn)btn.disabled=false;}});};
+}
+const originalToggleAdminField=toggleAdminField;
+toggleAdminField=(id,field)=>exclusiveAction('flag:'+id+':'+field,()=>originalToggleAdminField(id,field));
 
 boot();
 </script>
