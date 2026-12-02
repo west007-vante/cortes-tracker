@@ -1,0 +1,16 @@
+{
+  "data": "2026-12-02",
+  "ambiente": "isolado, respostas simuladas, sem rede e sem banco",
+  "resultados": [
+    "Período inclusivo: 1 dia, 2 dias e datas invertidas",
+    "Dois envios simultâneos produzem uma chamada; trava liberada no erro",
+    "Nota envia data/peças/valor numa chamada; rejeita peças fracionadas e volta a hoje",
+    "Compatibilidade de assinatura do cadastro após erro PGRST202 (sem execução anterior)",
+    "Atualização conserva elemento e data do calendário; soma faturamento registrado",
+    "Sucesso sem ID bloqueia reenvio e preserva o formulário",
+    "RPC ausente conserva peças/valor e não executa gravações antigas",
+    "Data futura rejeitada antes de qualquer chamada ao banco",
+    "Erro de autorização não causa segunda tentativa de edição",
+    "Reenvio reutiliza chave persistente; novo pedido recebe outra; dados não ficam no cache da chave"
+  ]
+}
