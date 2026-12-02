@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
-const html=await fs.readFile(new URL('./index.html',import.meta.url),'utf8');
+const html=await fs.readFile(new URL('../index.html',import.meta.url),'utf8');
 const js=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(x=>x[1]).join('\n');
 new vm.Script(js);
 function section(a,b){const start=js.indexOf(a);assert.ok(start>=0,a);const end=js.indexOf(b,start);assert.ok(end>start,b);return js.slice(start,end);}
@@ -61,5 +61,5 @@ vm.runInContext(section('async function criarPedidoSeguro(args){','/* ----------
 requestCtx.args={p_token:'ficticio',p_cliente_id:'cliente-ficticio',p_numero:'1'};await vm.runInContext('criarPedidoSeguro(args)',requestCtx);await vm.runInContext('criarPedidoSeguro(args)',requestCtx);assert.equal(sent[0].args.p_request_id,sent[1].args.p_request_id);assert.equal(sent[0].name,'criar_pedido_seguro_v9');requestCtx.args.p_numero='2';await vm.runInContext('criarPedidoSeguro(args)',requestCtx);assert.notEqual(sent[1].args.p_request_id,sent[2].args.p_request_id);assert.ok(!JSON.stringify([...cache.values()]).includes('cliente-ficticio'));
 results.push('Reenvio reutiliza chave persistente; novo pedido recebe outra; dados não ficam no cache da chave');
 
-await fs.writeFile(new URL('./VALIDACAO.json',import.meta.url),JSON.stringify({data:'2026-12-02',ambiente:'isolado, respostas simuladas, sem rede e sem banco',resultados:results},null,2));
+await fs.writeFile(new URL('./validacao-v9.json',import.meta.url),JSON.stringify({data:'2026-12-02',ambiente:'isolado, respostas simuladas, sem rede e sem banco',resultados:results},null,2));
 export default results;
