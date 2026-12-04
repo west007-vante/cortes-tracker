@@ -988,7 +988,7 @@ function pecasRegistros(){
   const notaTs={};EVENTOS.forEach(e=>{if(e.stage!=='nota')return;const t=new Date(e.ts).getTime();if(notaTs[e.pedido_id]==null||t<notaTs[e.pedido_id])notaTs[e.pedido_id]=t;});
   const out=[];
   PEDIDOS.forEach(p=>{const pc=parseInt(p.pecas,10);if(isNaN(pc))return;
-    const ts=notaTs[p.id]!=null?notaTs[p.id]:(p.nota?new Date(p.created_at).getTime():null);
+    const ts=dataNotaTs(p) ?? (p.nota?new Date(p.created_at).getTime():null);
     if(ts==null)return;
     out.push({pecas:pc,ts:ts,cliente:p.cliente||'—',cid:p.cliente_id||p.cliente||'?'});});
   return out;
@@ -1666,7 +1666,7 @@ const _renderBipOriginal = renderBip;
 renderBip = function(){
   _renderBipOriginal();
   const scan=document.getElementById('scanInput');
-  if(scan){const label=document.createElement('label');label.textContent='Data da bipagem';const date=document.createElement('input');date.type='date';date.id='bipData';date.value=tlHojeStr();date.dataset.manual='false';date.addEventListener('change',()=>{date.dataset.manual=date.value===tlHojeStr()?'false':'true';});date.addEventListener('focus',()=>{if(date.dataset.manual==='false')date.value=tlHojeStr();});label.appendChild(date);scan.before(label);}
+  if(scan&&activeBipStation==='nota'){const label=document.createElement('label');label.textContent='Data da bipagem da Nota';const date=document.createElement('input');date.type='date';date.id='bipData';date.value=tlHojeStr();date.dataset.defaultDate=date.value;date.dataset.manual='false';date.addEventListener('change',()=>{date.dataset.manual='true';});label.appendChild(date);scan.before(label);}
   const pin=document.getElementById('notaPecas'); if(!pin)return;
   const box=pin.parentElement;
   box.className='notafields';
@@ -1693,8 +1693,9 @@ renderBip = function(){
 handleScan = async function(code){
   if(busyActions.has('scan'))return;
   const msg=document.getElementById('scanMsg');if(!msg||!activeBipStation||!code.trim())return;
-  const date=document.getElementById('bipData');if(date&&date.dataset.manual==='false')date.value=tlHojeStr();
-  const dia=date&&date.value;
+  const date=document.getElementById('bipData');
+  if(date&&date.dataset.manual==='false'&&date.value===date.dataset.defaultDate&&date.dataset.defaultDate!==tlHojeStr()){date.value=tlHojeStr();date.dataset.defaultDate=date.value;}
+  const dia=activeBipStation==='nota'?(date&&date.value):tlHojeStr();
   if(!dia||!/^\d{4}-\d{2}-\d{2}$/.test(dia)||dia>tlHojeStr()){msg.className='scanmsg err';msg.textContent='Informe uma data válida até hoje.';return;}
   const pin=document.getElementById('notaPecas'),vin=document.getElementById('notaValor');
   const pecas=pin?Number(pin.value):null,valor=vin?Number(vin.value):null;
@@ -1706,7 +1707,7 @@ handleScan = async function(code){
     const r=await rpc('bipar_com_data_v9',{p_token:currentUser.token,p_codigo:code.trim(),p_stage:station,p_operador:operador||null,p_data:dia,p_pecas:station==='nota'?pecas:null,p_valor:station==='nota'?valor:null});
     msg.className='scanmsg '+(r.ok?'ok':'err');
     msg.textContent=r.ok?'✓ '+r.msg:(r.code==='PGRST202'?'Atualização da bipagem ainda não instalada no banco. Nenhuma operação foi enviada às funções antigas.':(r.uncertain?'Sem confirmação. Confira o pedido antes de repetir.':r.msg||'Não foi possível salvar.'));
-    if(r.ok){if(pin)pin.value='';if(vin)vin.value='';if(date){date.value=tlHojeStr();date.dataset.manual='false';}await loadAll();if(pin)pin.focus();}
+    if(r.ok){if(pin)pin.value='';if(vin)vin.value='';if(date){date.value=tlHojeStr();date.dataset.defaultDate=date.value;date.dataset.manual='false';}await loadAll();if(pin)pin.focus();}
   }finally{busyActions.delete('scan');}
 };
 
@@ -1726,7 +1727,7 @@ function faturados(){
   const out=[];
   (PEDIDOS||[]).forEach(p=>{
     if(p.valor==null || !p.nota) return;
-    const ts = tsEtapa(p.id,'nota');
+    const ts = dataNotaTs(p);
     if(ts==null || ts<i || ts>f) return;
     out.push({...p, _ts:ts});
   });
